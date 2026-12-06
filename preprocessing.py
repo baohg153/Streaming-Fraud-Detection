@@ -10,34 +10,18 @@ class SensorVectorizer:
     def fit(self, payloads):
         records = [json.loads(p) for p in payloads]
 
-        # Học danh sách và thứ tự sensor từ train.
         self.sensors_ = sorted({
             sensor for record in records for sensor in record
         })
 
         if not self.sensors_:
-            raise ValueError("Không tìm thấy sensor trong tập train")
+            raise ValueError("No sensors found in training data")
 
         self.feature_names_ = [
             f"{sensor}_{field}"
             for sensor in self.sensors_
             for field in ("present", "mean", "var", "n")
         ]
-
-        # Chỉ điền missing và scale các cột mean, var, n.
-        self.numeric_indices_ = [
-            i for i in range(len(self.feature_names_)) if i % 4 != 0
-        ]
-
-        X = self._extract(records)
-        numeric = X[:, self.numeric_indices_]
-
-        # Cột hoàn toàn thiếu được giữ lại và điền 0.
-        self.imputer_ = SimpleImputer(
-            strategy="median",
-            keep_empty_features=True,
-        )
-        numeric = self.imputer_.fit_transform(numeric)
 
         return self
 
