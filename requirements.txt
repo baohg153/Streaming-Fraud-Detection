@@ -1,0 +1,6 @@
+pandas==2.3.3
+regex==2025.11.3
+numpy==1.26.3
+scikit-learn==1.7.2
+lightgbm==4.7.0
+joblib==1.5.2
