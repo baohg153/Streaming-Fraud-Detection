@@ -8,6 +8,8 @@
 - GNU Make
 - Git
 
+Install these prerequisites before running the commands below. 
+
 ### 1. Clone the repository
 
 ```bash
@@ -38,7 +40,7 @@ Expected terminal output:
 ```text
 [SCORED] session_001 | risk_score=0.023000 |
 [SCORED] session_002 | risk_score=0.872000 | WARNING
-[REJECTED] session_003 | Missing event_ts
+[REJECTED] session_003 | sensor_payload must be a JSON object
 ...
 ```
 
@@ -67,11 +69,11 @@ This section explains:
 
 I converted the raw data into numerical features that the model can use.
 
-I excluded `session_id`, `account_id` and `event_ts` from the model's input features. I used `account_id` to split the dataset, and `label` as the prediction target.
+I excluded `session_id` and `account_id` from the model's input features. I used `account_id` to split the dataset, and `label` as the prediction target.
 
 The remaining input columns consist of:
 - Three categorical columns: `connection_type`, `os_family`, and `app_build_channel`.
-- Three structured text columns: `sensor_payload`, `granted_permissions`, and `client_ua`.
+- Four structured text columns: `event_ts`, `sensor_payload`, `granted_permissions`, and `client_ua`.
 - 15 numerical columns.
 
 #### 1. Categorical columns
@@ -82,7 +84,13 @@ This represents the categories without imposing a numerical order on them. For e
 
 **For implementation,** I used scikit-learn's `OneHotEncoder`, fitted it on the training set, and reused the fitted encoder for validation and stream inference. I set `handle_unknown="ignore"` to handle categories that were not present in the training set.
 
-#### 2. Column `sensor_payload`
+#### 2. Column `event_ts`
+
+I parsed `event_ts`, converted it to UTC, and represented the time of day as `hour_utc`, a floating-point value in the range `[0, 24)`. I calculated it as `hour + minute / 60 + second / 3600`. For example, `2026-10-04T05:30:36Z` becomes `5.51`. Subsecond precision is discarded. Missing or invalid timestamp values produce `NaN` for `hour_utc`.
+
+This feature allows the model to learn patterns associated with the time of day. I omitted the calendar date to avoid relying on the specific dates covered by the dataset.
+
+#### 3. Column `sensor_payload`
 
 The `sensor_payload` column contains a JSON object with three statistics for each reported sensor: `mean`, `var`, and `n`.
 
@@ -117,7 +125,7 @@ The `present` feature distinguishes an absent sensor from a sensor with readings
 
 I determined the sensor list from the training set and kept the same feature order during validation and inference.
 
-#### 3. Column `granted_permissions`
+#### 4. Column `granted_permissions`
 
 For example:
 
@@ -129,9 +137,9 @@ I split each string using `;` as the delimiter and converted the resulting permi
 
 This representation allows a session to have multiple permissions without treating different permission orders as different inputs.
 
-**For implementation,** I used scikit-learn's `MultiLabelBinarizer`, fitted it on the training set, and reused it for validation and inference.
+I learned the permission vocabulary from the training set and reused it to generate multi-hot vectors during validation and inference.
 
-#### 4. Column `client_ua`
+#### 5. Column `client_ua`
 
 For example:
 
@@ -195,27 +203,27 @@ All preprocessing components that learn from data were fitted only on the traini
 I used a classification threshold of 0.5 and evaluated the model using two main metrics:
 
 - **Macro-F1:** This gives equal weight to the F1 scores of both classes. It is more informative than accuracy alone for imbalanced datasets like this dataset.
-- **Recall for class 1:** This measures the proportion of suspicious sessions detected. Personally, I think missing a suspicious sesson can cause worse consequences than raising a false alarm, so I use this metrics besides Macro-F1.
+- **Recall for positive class:** This measures the proportion of suspicious sessions detected. Personally, I think missing a suspicious session can cause worse consequences than raising a false alarm, so I use this metric besides Macro-F1.
 
 The validation results were:
-- Macro-F1: `0.9177`
-- Recall for class 1: `0.8189`
+- Macro-F1: `0.9238`
+- Recall for positive class: `0.8031`
 
 Detailed results:
 
 ```text
-                precision    recall  f1-score   support
+              precision    recall  f1-score   support
 
-            0     0.9921    0.9945    0.9933      2921
-            1     0.8667    0.8189    0.8421       127
+           0     0.9915    0.9966    0.9940      2921
+           1     0.9107    0.8031    0.8536       127
 
-    accuracy                         0.9872      3048
-   macro avg     0.9294    0.9067    0.9177      3048
-weighted avg     0.9869    0.9872    0.9870      3048
+    accuracy                         0.9885      3048
+   macro avg     0.9511    0.8999    0.9238      3048
+weighted avg     0.9881    0.9885    0.9882      3048
 
 Confusion matrix [[TN, FP], [FN, TP]]:
-[[2905   16]
- [  23  104]]
+[[2911   10]
+ [  25  102]]
 ```
 
 ### My self-assessment
@@ -270,14 +278,14 @@ A configurable delay between sessions simulates a continuous stream. The pipelin
 
 **If the volume increased by 100 times:**
 - I would first measure whether one worker could still keep up with the arrival rate while meeting the required latency.
-- If it could not, I would separate ingestion from scoring using a durable queue and add scoring workers. The queue would buffer incoming sessions, while the workers would process them in parallel. Adding a queue alone would not increase scoring capacity.
-- If multiple workers wrote to the same output file, I would use a shared inter-process lock around each complete record write. 
+- If it could not, I would separate ingestion from scoring using a durable queue and add scoring workers. The queue would buffer incoming sessions, while the workers would process them in parallel. 
+- For workers on the same machine, an inter-process lock could protect shared file writes. Across machines, I would use a dedicated output consumer or storage that supports concurrent writes.
 
 ### How the model artifacts reach the pipeline
 
 After training, I save:
-- The LightGBM model as `lightgbm_model.txt`.
-- The fitted preprocessor as `preprocessor.joblib`.
+- The LightGBM model as `artifacts/lightgbm_model.txt`.
+- The fitted preprocessor as `artifacts/preprocessor.joblib`.
 
 Both artifacts are included in the repository, so running the pipeline does not require retraining.
 
@@ -292,7 +300,7 @@ At startup, the pipeline loads both artifacts into memory. Each session is trans
 | An output or rejection record cannot be written | Report the error and stop rather than continue processing without saving results |
 | Processing becomes slow | Reading slows down with processing; unread sessions remain in the CSV file |
 
-Malformed records can include invalid JSON, unexpected sensor payload structures, and non-numeric values in numerical fields. Expected missing numerical values are retained as `NaN` rather than automatically rejected.
+Malformed records can include invalid JSON, unexpected sensor payload structures, and non-numeric values in numerical fields. Expected missing numerical values are retained as `NaN` rather than automatically rejected. Missing or invalid timestamps also produce `NaN`, and the session is still scored.
 
 ### What I would add before production
 
@@ -300,5 +308,4 @@ Malformed records can include invalid JSON, unexpected sensor payload structures
 - **Recovery support:** Save processing progress and coordinate checkpoints with persisted output to avoid missing or duplicating results after a restart.
 - **Retries:** Retry temporary failures, such as transient storage errors, with a limited number of attempts.
 - **Monitoring:** Track throughput, latency, rejected-record rates, and the proportion of sessions flagged as suspicious.
-- **Artifact versioning:** Version the model and preprocessor together and support rollback.
 - **Real-world evaluation:** Validate the model on representative production data and choose an alert threshold based on the costs of missed suspicious sessions and false alarms.
