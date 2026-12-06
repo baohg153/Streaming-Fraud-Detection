@@ -1,8 +1,7 @@
 import pandas as pd
 import json
-from sklearn.preprocessing import MultiLabelBinarizer, OneHotEncoder
+from sklearn.preprocessing import OneHotEncoder
 import numpy as np
-from sklearn.impute import SimpleImputer
 import re
 
 # Column sensor payload ----
@@ -68,7 +67,7 @@ def parse_permissions(value):
 
 # Column "Client UA" -----
 def extract_ua_features(client_ua):
-    """Trích 6 features từ một chuỗi client_ua."""
+    """Extract six features from a client_ua string."""
     text = client_ua.lower().strip() if isinstance(client_ua, str) else ""
 
     version = re.search(r"\bgcapp\s*[/\-]?\s*v?(\d+)\.(\d+)\.(\d+)\b", text)
@@ -114,6 +113,7 @@ class DataPreprocessing:
     ]
 
     SPECIAL_COLUMNS = {
+        "event_ts",
         "sensor_payload",
         "granted_permissions",
         "client_ua",
@@ -134,27 +134,38 @@ class DataPreprocessing:
         )
 
     @staticmethod
+    def _extract_timestamp_hours(timestamps):
+        """Extract decimal UTC hours; missing or invalid timestamps become NaN."""
+        parsed = pd.to_datetime(
+            timestamps, utc=True, format="mixed", errors="coerce"
+        )
+        decimal_hours = (
+            parsed.dt.hour
+            + parsed.dt.minute / 60
+            + parsed.dt.second / 3600
+        )
+        return decimal_hours.to_numpy(dtype=float).reshape(-1, 1)
+
+    @staticmethod
     def _parse_payload(payload):
-        """Báo lỗi nếu JSON không hợp lệ để pipeline bên ngoài xử lý."""
+        """Raise an error for invalid JSON so the calling pipeline can handle it."""
         record = json.loads(payload) if isinstance(payload, str) else payload
 
         if not isinstance(record, dict):
-            raise ValueError("sensor_payload phải là JSON object")
+            raise ValueError("sensor_payload must be a JSON object")
 
         if any(not isinstance(value, dict) for value in record.values()):
-            raise ValueError("Dữ liệu của mỗi sensor phải là object")
+            raise ValueError("Each sensor's data must be an object")
 
         return record
 
     def fit(self, train_df):
-        # Cố định thứ tự các cột số từ train.
         self.numeric_columns_ = [
             col for col in train_df.columns
             if col not in self.SPECIAL_COLUMNS
             and col not in self.exclude_columns
         ]
 
-        # Kiểm tra các cột còn lại thực sự chuyển được thành số.
         train_df[self.numeric_columns_].apply(
             pd.to_numeric, errors="raise"
         )
@@ -185,6 +196,7 @@ class DataPreprocessing:
 
         self.feature_names_ = (
             self.numeric_columns_
+            + ["hour_utc"]
             + [
                 f"sensor_{sensor}_{field}"
                 for sensor in self.sensors_
@@ -209,20 +221,23 @@ class DataPreprocessing:
 
     def transform(self, df):
         if not hasattr(self, "feature_names_"):
-            raise RuntimeError("Cần gọi fit() trước transform()")
+            raise RuntimeError("Call fit() before transform()")
 
-        required = set(self.numeric_columns_) | self.SPECIAL_COLUMNS
+        required = (set(self.numeric_columns_) | self.SPECIAL_COLUMNS) - {"event_ts"}
         missing = required - set(df.columns)
 
         if missing:
             raise ValueError(f"Lack of columns: {sorted(missing)}")
 
-        # Giữ đúng thứ tự cột đã học từ train.
+        # Preserve the column order learned from the training data.
         numeric = (
             df[self.numeric_columns_]
             .apply(pd.to_numeric, errors="raise")
             .to_numpy(dtype=float, na_value=np.nan)
         )
+
+        timestamps = df.get("event_ts", pd.Series(np.nan, index=df.index))
+        timestamp_hours = self._extract_timestamp_hours(timestamps)
 
         special_vectors = []
 
@@ -278,7 +293,7 @@ class DataPreprocessing:
         )
 
         return np.concatenate(
-            [numeric, special, categorical],
+            [numeric, timestamp_hours, special, categorical],
             axis=1,
         )
 

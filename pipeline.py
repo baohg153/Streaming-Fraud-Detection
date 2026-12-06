@@ -12,35 +12,24 @@ from preprocessing import DataPreprocessing
 
 
 def write_jsonl(file, record):
-    """Ghi một record và đẩy ngay dữ liệu ra file."""
+    """Write a record and flush it to the file immediately."""
     file.write(json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n")
     file.flush()
 
 
 def score_session(session, preprocessor, model):
-    """Kiểm tra một session, transform và trả risk score."""
+    """Validate a session, transform its features, and return its risk score."""
     session_id = session.get("session_id")
 
     if not isinstance(session_id, str) or not session_id.strip():
         raise ValueError("Missing session_id")
 
-    timestamp = session.get("event_ts")
-
-    if not isinstance(timestamp, str) or not timestamp.strip():
-        raise ValueError("Missing event_ts")
-
-    # Kiểm tra timestamp hợp lệ.
-    parsed_timestamp = pd.to_datetime(timestamp, utc=True, errors="raise")
-
-    if pd.isna(parsed_timestamp):
-        raise ValueError("Invalid event_ts")
-
     session_df = pd.DataFrame([session])
 
-    # Dùng preprocessing đã fit, không fit lại.
+    # Reuse the fitted preprocessor without refitting.
     features = preprocessor.transform(session_df)
 
-    # Với model được load bằng lgb.Booster, predict trả score class 1.
+    # For a model loaded with lgb.Booster, predict returns the class 1 score.
     risk_score = float(model.predict(features)[0])
 
     if not math.isfinite(risk_score) or not 0 <= risk_score <= 1:
@@ -57,7 +46,7 @@ def run_pipeline(args):
     output_path = Path(args.output)
     rejected_path = Path(args.rejected)
 
-    # Tránh vô tình ghi đè input hoặc ghi chung hai loại output.
+    # Prevent overwriting inputs or writing both output types to the same file.
     paths = [
         input_path.resolve(),
         output_path.resolve(),
@@ -68,8 +57,8 @@ def run_pipeline(args):
     if len(set(paths)) != len(paths):
         raise ValueError("Input, output, and artifact paths must be different")
 
-    # Load một lần khi khởi động.
-    # Nếu artifact lỗi, chương trình dừng và báo lỗi rõ ràng.
+    # Load artifacts once at startup.
+    # If loading fails, stop the program and report the error.
     model = lgb.Booster(model_file=args.model)
     preprocessor = joblib.load(args.preprocessor)
 
@@ -80,7 +69,7 @@ def run_pipeline(args):
     rejected = 0
     started_at = time.perf_counter()
 
-    # Mỗi lần chạy tạo lại output, không append kết quả của lần chạy trước.
+    # Overwrite outputs on each run instead of appending to previous results.
     with (
         input_path.open("r", encoding="utf-8-sig", newline="") as source,
         output_path.open("w", encoding="utf-8") as output,
@@ -88,24 +77,28 @@ def run_pipeline(args):
     ):
         reader = csv.DictReader(source)
 
-        required_columns = {"session_id", "event_ts"}
+        required_columns = {"session_id"}
         if not required_columns.issubset(reader.fieldnames or []):
-            raise ValueError("CSV is missing session_id or event_ts columns")
+            raise ValueError("CSV is missing session_id column")
 
         for record_number, session in enumerate(reader, start=1):
             try:
-                # DictReader dùng key None khi dòng có thừa trường.
+                # DictReader uses the None key for extra fields in a record.
                 if None in session:
                     raise ValueError("CSV record has extra fields")
 
-                if any(value is None for value in session.values()):
+                if any(
+                    value is None
+                    for key, value in session.items()
+                    if key != "event_ts"
+                ):
                     raise ValueError("CSV record has missing fields")
 
                 result = score_session(session, preprocessor, model)
 
             except (ValueError, TypeError, KeyError, OverflowError) as exc:
-                # Chỉ bắt lỗi dữ liệu của session.
-                # Lỗi model/hệ thống ngoài nhóm này sẽ dừng chương trình.
+                # Catch session data errors only.
+                # Model or system errors outside these types stop the program.
                 write_jsonl(errors, {
                     "record_number": record_number,
                     "session_id": session.get("session_id"),
@@ -121,7 +114,7 @@ def run_pipeline(args):
                 )
 
             else:
-                # Ghi ngoài try để lỗi lưu output không bị coi là record lỗi.
+                # Write outside try so storage errors are not treated as bad records.
                 write_jsonl(output, result)
 
                 successful += 1
@@ -133,7 +126,7 @@ def run_pipeline(args):
                     flush=True,
                 )
 
-            # Mô phỏng session đến liên tục.
+            # Simulate continuously arriving sessions.
             time.sleep(args.interval)
 
     elapsed = time.perf_counter() - started_at
